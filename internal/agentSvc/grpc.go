@@ -50,6 +50,9 @@ func (s *AgentGRPCServer) GetAgent(ctx context.Context, req *agentpb.GetAgentReq
 	if err != nil {
 		return nil, err
 	}
+	if ag == nil {
+		return nil, status.Error(codes.NotFound, "agent not found")
+	}
 	return &agentpb.GetAgentResponse{
 		Id:        ag.ID,
 		UserId:    ag.UserID,

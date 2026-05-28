@@ -10,6 +10,7 @@ import (
 
 	authsvc "github.com/dragodui/my-deploy/internal/authSvc"
 	shareddb "github.com/dragodui/my-deploy/internal/shared/db"
+	sharedhttp "github.com/dragodui/my-deploy/internal/shared/http"
 	"github.com/dragodui/my-deploy/internal/shared/http/middleware"
 	authpb "github.com/dragodui/my-deploy/internal/shared/proto/authpb/proto"
 	_ "github.com/lib/pq"
@@ -63,7 +64,7 @@ func main() {
 	mux.Handle("GET /api/me", middleware.JWTAuth(cfg.JWTSecret)(http.HandlerFunc(handler.Me)))
 
 	log.Printf("Starting HTTP server on port %d...", cfg.Port)
-	if err := http.ListenAndServe(":"+strconv.Itoa(cfg.Port), mux); err != nil {
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {
 		log.Fatalf("failed to start http server: %v", err)
 	}
 }

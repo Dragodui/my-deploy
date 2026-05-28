@@ -33,6 +33,19 @@ func NewDeployHandler(svc DeployServicer, agentClient agentpb.AgentInternalClien
 	return &DeployHandler{svc: svc, agentClient: agentClient}
 }
 
+func (h *DeployHandler) authorizeAgent(ctx context.Context, userID, agentID string) bool {
+	if agentID == "" {
+		return false
+	}
+
+	ag, err := h.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{Id: agentID})
+	if err != nil || ag == nil {
+		return false
+	}
+
+	return ag.UserId == userID
+}
+
 func (h *DeployHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID := r.Header.Get("X-User-ID")
 	if userID == "" {
@@ -56,10 +69,7 @@ func (h *DeployHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var agentReq agentpb.GetAgentRequest = agentpb.GetAgentRequest{
-		Id: req.AgentID,
-	}
-	ag, err := h.agentClient.GetAgent(r.Context(), &agentReq)
+	ag, err := h.agentClient.GetAgent(r.Context(), &agentpb.GetAgentRequest{Id: req.AgentID})
 	if err != nil {
 		log.Printf("[ERROR] deploy.Create agent lookup: %v", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -110,6 +120,10 @@ func (h *DeployHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if !h.authorizeAgent(r.Context(), userID, deploy.AgentID) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	if deploy.Status == "deploying" {
 		deploy.Progress = h.svc.GetProgress(r.Context(), id)
@@ -133,6 +147,10 @@ func (h *DeployHandler) ListByAgent(w http.ResponseWriter, r *http.Request) {
 	agentID := r.URL.Query().Get("agent_id")
 	if agentID == "" {
 		http.Error(w, "agent_id query param is required", http.StatusBadRequest)
+		return
+	}
+	if !h.authorizeAgent(r.Context(), userID, agentID) {
+		http.Error(w, "agent not found", http.StatusForbidden)
 		return
 	}
 
@@ -215,6 +233,10 @@ func (h *DeployHandler) Stop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if deploy == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	if deploy.AgentID == "" {
 		http.Error(w, "no agent for this deploy found", http.StatusBadRequest)
@@ -225,10 +247,7 @@ func (h *DeployHandler) Stop(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no container for this deploy found", http.StatusBadRequest)
 		return
 	}
-	agentReq := agentpb.GetAgentRequest{
-		Id: deploy.AgentID,
-	}
-	ag, err := h.agentClient.GetAgent(r.Context(), &agentReq)
+	ag, err := h.agentClient.GetAgent(r.Context(), &agentpb.GetAgentRequest{Id: deploy.AgentID})
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -268,6 +287,10 @@ func (h *DeployHandler) Start(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if deploy == nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 
 	if deploy.AgentID == "" {
 		http.Error(w, "no agent for this deploy found", http.StatusBadRequest)
@@ -278,10 +301,7 @@ func (h *DeployHandler) Start(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no container for this deploy found", http.StatusBadRequest)
 		return
 	}
-	agentReq := agentpb.GetAgentRequest{
-		Id: deploy.AgentID,
-	}
-	ag, err := h.agentClient.GetAgent(r.Context(), &agentReq)
+	ag, err := h.agentClient.GetAgent(r.Context(), &agentpb.GetAgentRequest{Id: deploy.AgentID})
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return

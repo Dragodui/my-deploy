@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 
+	sharedhttp "github.com/dragodui/my-deploy/internal/shared/http"
 	templatesvc "github.com/dragodui/my-deploy/internal/templateSvc"
 )
 
@@ -59,5 +60,7 @@ func main() {
 	})
 
 	log.Printf("template service starting on port %d", port)
-	http.ListenAndServe(":"+strconv.Itoa(port), mux)
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(port), mux).ListenAndServe(); err != nil {
+		log.Fatalf("failed to start http server: %v", err)
+	}
 }

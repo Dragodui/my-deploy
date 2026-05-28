@@ -10,6 +10,7 @@ import (
 
 	agentsvc "github.com/dragodui/my-deploy/internal/agentSvc"
 	shareddb "github.com/dragodui/my-deploy/internal/shared/db"
+	sharedhttp "github.com/dragodui/my-deploy/internal/shared/http"
 	agentpb "github.com/dragodui/my-deploy/internal/shared/proto/agentpb/proto"
 	_ "github.com/lib/pq"
 	"google.golang.org/grpc"
@@ -64,7 +65,7 @@ func main() {
 	mux.HandleFunc("GET /ws/agent", wsHandler.HandleAgentWS)
 
 	log.Printf("Starting HTTP server on port %d...", cfg.Port)
-	if err := http.ListenAndServe(":"+strconv.Itoa(cfg.Port), mux); err != nil {
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {
 		log.Fatalf("failed to start http server: %v", err)
 	}
 }

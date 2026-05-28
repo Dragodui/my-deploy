@@ -5,12 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	"maps"
 
 	"github.com/dragodui/my-deploy/internal/shared/models"
 	agentpb "github.com/dragodui/my-deploy/internal/shared/proto/agentpb/proto"
 	"github.com/google/uuid"
+)
+
+const (
+	agentCreateTimeout   = 10 * time.Minute
+	agentCommandTimeout  = 30 * time.Second
+	agentProgressTimeout = 5 * time.Second
 )
 
 type DeployRepo interface {
@@ -170,7 +177,8 @@ func (svc *DeployService) Create(ctx context.Context, agentID string, req models
 	})
 
 	go func() {
-		localCtx := context.Background()
+		localCtx, cancel := context.WithTimeout(context.Background(), agentCreateTimeout)
+		defer cancel()
 		defer svc.cmdMap.Delete(saved.ID)
 		result, err := svc.agentClient.SendCommand(localCtx, &agentpb.SendCommandRequest{
 			AgentId: agentID,
@@ -196,9 +204,15 @@ func (svc *DeployService) Create(ctx context.Context, agentID string, req models
 }
 
 func (svc *DeployService) InspectDeployment(ctx context.Context, id string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
+
 	deploy, err := svc.repo.GetByID(ctx, id)
 	if err != nil {
 		return "", err
+	}
+	if deploy == nil {
+		return "", fmt.Errorf("deployment not found")
 	}
 
 	if deploy.ContainerID == nil || *deploy.ContainerID == "" {
@@ -222,6 +236,9 @@ func (svc *DeployService) InspectDeployment(ctx context.Context, id string) (str
 }
 
 func (svc *DeployService) GetProgress(ctx context.Context, deployID string) string {
+	ctx, cancel := context.WithTimeout(ctx, agentProgressTimeout)
+	defer cancel()
+
 	deploy, ok := svc.cmdMap.Load(deployID)
 	if !ok {
 		return "error"
@@ -261,12 +278,18 @@ func (svc *DeployService) Update(ctx context.Context, userID, id string, params 
 	if err != nil {
 		return nil, err
 	}
+	if deploy == nil {
+		return nil, fmt.Errorf("deployment not found")
+	}
 
 	agent, err := svc.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{
 		Id: deploy.AgentID,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if agent == nil {
+		return nil, fmt.Errorf("agent not found")
 	}
 
 	if agent.UserId != userID {
@@ -285,12 +308,18 @@ func (svc *DeployService) Delete(ctx context.Context, userID, id string) error {
 	if err != nil {
 		return err
 	}
+	if deploy == nil {
+		return fmt.Errorf("deployment not found")
+	}
 
 	agent, err := svc.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{
 		Id: deploy.AgentID,
 	})
 	if err != nil {
 		return err
+	}
+	if agent == nil {
+		return fmt.Errorf("agent not found")
 	}
 	if agent.UserId != userID {
 		return fmt.Errorf("invalid user id")
@@ -304,6 +333,8 @@ func (svc *DeployService) Delete(ctx context.Context, userID, id string) error {
 }
 
 func (svc *DeployService) rollbackContainer(ctx context.Context, agentID, containerID string) error {
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
 
 	if _, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
 		Cmd: &agentpb.Command{
@@ -329,6 +360,9 @@ func (svc *DeployService) rollbackContainer(ctx context.Context, agentID, contai
 }
 
 func (svc *DeployService) Start(ctx context.Context, containerID, agentID string) error {
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
+
 	_, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
 		Cmd: &agentpb.Command{
 			Type:    "start",
@@ -342,6 +376,9 @@ func (svc *DeployService) Start(ctx context.Context, containerID, agentID string
 }
 
 func (svc *DeployService) Stop(ctx context.Context, containerID, agentID string) error {
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
+
 	_, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
 		Cmd: &agentpb.Command{
 			Type:    "stop",

@@ -9,6 +9,7 @@ import (
 
 	deploysvc "github.com/dragodui/my-deploy/internal/deploySvc"
 	shareddb "github.com/dragodui/my-deploy/internal/shared/db"
+	sharedhttp "github.com/dragodui/my-deploy/internal/shared/http"
 	_ "github.com/lib/pq"
 )
 
@@ -57,7 +58,7 @@ func main() {
 	mux.HandleFunc("PATCH /api/deployments/{id}", handler.Update)
 
 	log.Printf("Starting HTTP server on port %d...", cfg.Port)
-	if err := http.ListenAndServe(":"+strconv.Itoa(cfg.Port), mux); err != nil {
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {
 		log.Fatalf("failed to start http server: %v", err)
 	}
 }

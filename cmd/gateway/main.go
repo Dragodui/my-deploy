@@ -9,6 +9,7 @@ import (
 
 	"github.com/dragodui/my-deploy/internal/gateway"
 	"github.com/dragodui/my-deploy/internal/shared/auth"
+	sharedhttp "github.com/dragodui/my-deploy/internal/shared/http"
 )
 
 func healthCheck(w http.ResponseWriter, r *http.Request) {
@@ -83,5 +84,7 @@ func main() {
 	mux.Handle("GET /ws/logs/", gateway.WSProxy(cfg.DeployURL))
 
 	log.Printf("gateway starting on port %d", cfg.Port)
-	http.ListenAndServe(":"+strconv.Itoa(cfg.Port), mux)
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {
+		log.Fatalf("failed to start http server: %v", err)
+	}
 }

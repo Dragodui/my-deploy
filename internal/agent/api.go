@@ -52,7 +52,7 @@ type InstallMeta struct {
 func NewAPIClient(url string) *APIClient {
 	return &APIClient{
 		ServerURL:  url,
-		HTTPClient: &http.Client{},
+		HTTPClient: &http.Client{Timeout: 30 * time.Second},
 	}
 }
 

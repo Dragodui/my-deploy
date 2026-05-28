@@ -3,6 +3,7 @@ package deploysvc
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/dragodui/my-deploy/internal/shared/models"
 )
@@ -15,7 +16,7 @@ type TemplateClient struct {
 func NewTemplateClient(baseURL string) *TemplateClient {
 	return &TemplateClient{
 		baseURL: baseURL,
-		http:    &http.Client{},
+		http:    &http.Client{Timeout: 10 * time.Second},
 	}
 }
 

@@ -4,13 +4,31 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/dragodui/my-deploy/internal/agent"
 	"github.com/gorilla/websocket"
 )
 
+const maxWSMessageBytes = 1 << 20
+
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: sameOriginOrNoOrigin,
+}
+
+func sameOriginOrNoOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 type WSHandler struct {
@@ -42,6 +60,7 @@ func (h *WSHandler) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 		log.Printf("websocket upgrade failed: %v", err)
 		return
 	}
+	conn.SetReadLimit(maxWSMessageBytes)
 
 	ac := h.registry.Register(agentID, conn)
 	log.Printf("agent connected: %s", agentID)

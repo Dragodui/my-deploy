@@ -9,8 +9,24 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const maxWSMessageBytes = 1 << 20
+
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: sameOriginOrNoOrigin,
+}
+
+func sameOriginOrNoOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+
+	return strings.EqualFold(u.Host, r.Host)
 }
 
 // WSProxy proxies a WebSocket connection to a backend service.
@@ -47,6 +63,7 @@ func WSProxy(backendURL *url.URL) http.Handler {
 			return
 		}
 		defer backendConn.Close()
+		backendConn.SetReadLimit(maxWSMessageBytes)
 
 		// upgrade client
 		clientConn, err := upgrader.Upgrade(w, r, nil)
@@ -55,6 +72,7 @@ func WSProxy(backendURL *url.URL) http.Handler {
 			return
 		}
 		defer clientConn.Close()
+		clientConn.SetReadLimit(maxWSMessageBytes)
 
 		// pipe: client → backend
 		go func() {

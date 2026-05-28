@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/netip"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,6 +25,11 @@ type Handler struct {
 
 type ProgressFunc func(Progress)
 type LogFunc func(LogChunk)
+
+var (
+	containerNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	envKeyPattern        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
 
 func NewHandler(docker *client.Client) *Handler {
 	return &Handler{docker: docker}
@@ -69,6 +77,9 @@ func (h *Handler) handleInspect(ctx context.Context, cmd Command) Result {
 func (h *Handler) handleCreate(ctx context.Context, cmd Command, notify ProgressFunc) Result {
 	var p CreatePayload
 	if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+		return Result{Type: "result", ID: cmd.ID, Success: false, Error: "invalid payload: " + err.Error()}
+	}
+	if err := validateCreatePayload(p); err != nil {
 		return Result{Type: "result", ID: cmd.ID, Success: false, Error: "invalid payload: " + err.Error()}
 	}
 
@@ -227,4 +238,66 @@ func parseMemory(s string) int64 {
 		return 0
 	}
 	return val * multiplier
+}
+
+func validateCreatePayload(p CreatePayload) error {
+	if !containerNamePattern.MatchString(p.Name) {
+		return errors.New("invalid container name")
+	}
+	if !validImageRef(p.Image) {
+		return errors.New("invalid image")
+	}
+	for k := range p.Env {
+		if !envKeyPattern.MatchString(k) {
+			return fmt.Errorf("invalid env key: %s", k)
+		}
+	}
+	for _, pb := range p.Ports {
+		if pb.ContainerPort < 1 || pb.ContainerPort > 65535 {
+			return fmt.Errorf("invalid container port: %d", pb.ContainerPort)
+		}
+		if pb.HostPort < 1 || pb.HostPort > 65535 {
+			return fmt.Errorf("invalid host port: %d", pb.HostPort)
+		}
+	}
+	for _, vol := range p.Volumes {
+		if !validContainerPath(vol.ContainerPath) {
+			return fmt.Errorf("invalid container path: %s", vol.ContainerPath)
+		}
+		if !validHostPath(vol.HostPath) {
+			return fmt.Errorf("invalid host path: %s", vol.HostPath)
+		}
+	}
+	if p.Memory != "" {
+		mem := parseMemory(p.Memory)
+		if mem <= 0 || mem > 64*1024*1024*1024 {
+			return errors.New("invalid memory limit")
+		}
+	}
+	if p.CPU < 0 || p.CPU > 64 {
+		return errors.New("invalid cpu limit")
+	}
+
+	return nil
+}
+
+func validImageRef(image string) bool {
+	image = strings.TrimSpace(image)
+	if image == "" || len(image) > 255 {
+		return false
+	}
+	return !strings.ContainsAny(image, " \t\r\n")
+}
+
+func validContainerPath(containerPath string) bool {
+	containerPath = path.Clean(containerPath)
+	return strings.HasPrefix(containerPath, "/") && containerPath != "/" && !strings.Contains(containerPath, "\x00")
+}
+
+func validHostPath(hostPath string) bool {
+	hostPath = path.Clean(hostPath)
+	if strings.Contains(hostPath, "\x00") {
+		return false
+	}
+	return strings.HasPrefix(hostPath, "/var/lib/mydeploy/")
 }
