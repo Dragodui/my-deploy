@@ -11,7 +11,7 @@ build-cli:
 build-agent:
 	go build -o bin/mydeploy-agent ./cmd/agent
 
-# Needs cgo and OpenGL/X11 headers (Debian/Ubuntu: libgl1-mesa-dev xorg-dev).
+# Needs cgo and OpenGL/X11/Wayland headers (Debian/Ubuntu: libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev).
 build-desktop:
 	go build -o bin/mydeploy-desktop ./cmd/desktop
 

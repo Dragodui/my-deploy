@@ -110,8 +110,8 @@ make run-desktop          # builds mydeploy-agent and mydeploy-desktop into bin/
 ```
 
 It shares `~/.mydeploy/config.json` with the CLI. Building needs cgo and the
-OpenGL/X11 development headers (Debian/Ubuntu: `sudo apt install gcc libgl1-mesa-dev xorg-dev`;
-Arch: `mesa libxcursor libxrandr libxinerama libxi`). The first build takes a few minutes.
+OpenGL/X11 development headers (Debian/Ubuntu: `sudo apt install gcc libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`;
+Arch: `mesa libxcursor libxrandr libxinerama libxi wayland libxkbcommon`). The first build takes a few minutes.
 
 ### Kubernetes Deployment (Minikube)
 
