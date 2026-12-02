@@ -147,7 +147,7 @@ func (m *DeployEditModel) buildUpdateRequest() (models.UpdateDeploymentReq, erro
 
 	portsStr := strings.TrimSpace(m.inputs[2].Value())
 	if portsStr != "" {
-		ports, err := parsePortsString(portsStr)
+		ports, err := agent.ParsePorts(portsStr)
 		if err != nil {
 			return req, err
 		}

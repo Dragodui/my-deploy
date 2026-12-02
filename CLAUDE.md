@@ -13,6 +13,7 @@ go run cmd/template-service/main.go
 go run cmd/gateway/main.go
 go run cmd/cli/main.go
 go run cmd/agent/main.go --token <token> --url <server-url>
+go run cmd/desktop/main.go   # Fyne desktop client (needs cgo + GL/X11 headers)
 
 # Run all services with Docker Compose
 docker compose up --build
@@ -61,6 +62,8 @@ Shared code lives in `internal/shared/`: models, auth utilities, HTTP middleware
 The agent client code (`internal/agent/`) handles WebSocket connection, Docker operations, and local config (`~/.mydeploy/config.json`).
 
 The CLI (`internal/cli/`) is a set of Bubble Tea models: auth → agent selection → home → deploy/deploy_list/logs screens.
+
+The desktop client (`internal/desktop/`, Fyne) uses the same `agent.APIClient` and config file. Network calls run in goroutines and update widgets through `fyne.Do` (see `background` in `app.go`).
 
 ### Environment variables
 

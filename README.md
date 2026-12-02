@@ -98,6 +98,21 @@ Recommended next step for production convenience:
 - Add package-based install paths (`.deb`/`.rpm`) or a dedicated download endpoint.
 - Add bootstrap token cleanup / revocation policies in the agent service.
 
+### Desktop app
+
+A graphical client (Fyne) with the same features as the TUI: sign in or
+register, choose or add an agent (this computer or a remote Linux server),
+list deployments with live status, deploy from a template or a custom image,
+start/stop/edit/delete, and follow logs.
+
+```bash
+make run-desktop          # builds mydeploy-agent and mydeploy-desktop into bin/
+```
+
+It shares `~/.mydeploy/config.json` with the CLI. Building needs cgo and the
+OpenGL/X11 development headers (Debian/Ubuntu: `sudo apt install gcc libgl1-mesa-dev xorg-dev`;
+Arch: `mesa libxcursor libxrandr libxinerama libxi`). The first build takes a few minutes.
+
 ### Kubernetes Deployment (Minikube)
 
 To deploy the full stack into a local Kubernetes cluster:
@@ -133,7 +148,8 @@ To deploy the full stack into a local Kubernetes cluster:
 
 | Command | Description |
 |---------|-------------|
-| `make build` | Build all Go binaries to `bin/` |
+| `make build` | Build the CLI, agent and desktop app to `bin/` |
+| `make run-desktop` | Build and start the desktop app |
 | `make docker-build-all` | Build all Docker images (v1.0.2) |
 | `make k8s-install` | Install/Setup everything in Kubernetes |
 | `make k8s-status` | Check status of Pods, Services, and Ingress |

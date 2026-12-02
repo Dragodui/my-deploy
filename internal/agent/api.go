@@ -433,8 +433,14 @@ func (api *APIClient) StartDeployment(jwt, deployID string) error {
 	return api.manageDeployment(jwt, deployID, "start")
 }
 
-func (api *APIClient) DeleteDeployment(jwt, deployID string) error {
-	req, err := http.NewRequest("DELETE", api.ServerURL+"/api/deployments/"+deployID, nil)
+// DeleteDeployment removes a deployment. With force the record is deleted
+// even if the agent is offline and the container cannot be removed.
+func (api *APIClient) DeleteDeployment(jwt, deployID string, force bool) error {
+	endpoint := api.ServerURL + "/api/deployments/" + deployID
+	if force {
+		endpoint += "?force=true"
+	}
+	req, err := http.NewRequest("DELETE", endpoint, nil)
 	if err != nil {
 		return err
 	}

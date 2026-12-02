@@ -117,7 +117,7 @@ func (m DeployListModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.loading = true
 					return m, tea.Batch(m.spinner.Tick, listDeploymentsCmd(m.api, m.config.JWT, m.config.AgentID))
 				case "Delete":
-					err := m.api.DeleteDeployment(m.config.JWT, m.selected.ID)
+					err := m.api.DeleteDeployment(m.config.JWT, m.selected.ID, false)
 					if err != nil {
 						m.err = err
 						return m, nil

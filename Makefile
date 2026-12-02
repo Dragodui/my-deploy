@@ -1,15 +1,22 @@
 REGISTRY ?= my-registry
 VERSION ?= v1.0.2
 
-.PHONY: build-cli build-agent build-server build docker-build docker-build-all
+.PHONY: build-cli build-agent build-desktop run-desktop build docker-build docker-build-all
 
-build: build-cli build-agent build-server
+build: build-cli build-agent build-desktop
 
 build-cli:
 	go build -o bin/mydeploy ./cmd/cli
 
 build-agent:
 	go build -o bin/mydeploy-agent ./cmd/agent
+
+# Needs cgo and OpenGL/X11 headers (Debian/Ubuntu: libgl1-mesa-dev xorg-dev).
+build-desktop:
+	go build -o bin/mydeploy-desktop ./cmd/desktop
+
+run-desktop: build-agent build-desktop
+	./bin/mydeploy-desktop
 
 # Docker build targets
 docker-build-auth:

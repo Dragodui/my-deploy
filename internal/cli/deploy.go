@@ -330,7 +330,7 @@ func (m *DeployModel) buildDeployRequest() (models.DeployRequest, error) {
 		}
 
 		envIdx := 1 + len(m.selectedTemplate.Ports)
-		req.Env = parseEnvString(m.inputs[envIdx].Value())
+		req.Env = agent.ParseEnv(m.inputs[envIdx].Value())
 	} else {
 		name := strings.TrimSpace(m.inputs[0].Value())
 		if name == "" {
@@ -345,60 +345,17 @@ func (m *DeployModel) buildDeployRequest() (models.DeployRequest, error) {
 
 		portsStr := strings.TrimSpace(m.inputs[2].Value())
 		if portsStr != "" {
-			ports, err := parsePortsString(portsStr)
+			ports, err := agent.ParsePorts(portsStr)
 			if err != nil {
 				return req, err
 			}
 			req.Ports = ports
 		}
 
-		req.Env = parseEnvString(m.inputs[3].Value())
+		req.Env = agent.ParseEnv(m.inputs[3].Value())
 	}
 
 	return req, nil
-}
-
-func parsePortsString(s string) ([]models.PortBinding, error) {
-	var ports []models.PortBinding
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		sides := strings.SplitN(part, ":", 2)
-		if len(sides) != 2 {
-			return nil, fmt.Errorf("invalid port format: %s (expected host:container)", part)
-		}
-		host, err := strconv.Atoi(strings.TrimSpace(sides[0]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid host port: %s", sides[0])
-		}
-		container, err := strconv.Atoi(strings.TrimSpace(sides[1]))
-		if err != nil {
-			return nil, fmt.Errorf("invalid container port: %s", sides[1])
-		}
-		ports = append(ports, models.PortBinding{HostPort: host, ContainerPort: container})
-	}
-	return ports, nil
-}
-
-func parseEnvString(s string) map[string]string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil
-	}
-	env := make(map[string]string)
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) == 2 {
-			env[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
-		}
-	}
-	return env
 }
 
 func (m *DeployModel) updateFocus() tea.Cmd {
