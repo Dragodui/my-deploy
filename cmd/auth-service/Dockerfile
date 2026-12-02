@@ -5,9 +5,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN go build -o auth-service ./cmd/auth-service
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/auth-service ./cmd/auth-service
 
-FROM alpine:latest
-COPY --from=build /app/auth-service /auth-service
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 app
+COPY --from=build /out/auth-service /auth-service
 COPY migrations/auth /migrations
+USER app
 CMD ["/auth-service"]

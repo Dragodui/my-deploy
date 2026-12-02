@@ -139,6 +139,41 @@ func (r *AgentRepository) GetBootstrapToken(ctx context.Context, token string) (
 	return &bt, nil
 }
 
+// ClaimBootstrapToken atomically marks an unused, unexpired token as used and
+// returns it, or nil when the token cannot be used. Two concurrent exchanges
+// of the same token cannot both succeed.
+func (r *AgentRepository) ClaimBootstrapToken(ctx context.Context, token string) (*models.AgentBootstrapToken, error) {
+	var bt models.AgentBootstrapToken
+
+	err := r.db.QueryRowContext(ctx, `
+		UPDATE agent_bootstrap_tokens
+		SET used_at = NOW()
+		WHERE token = $1 AND used_at IS NULL AND expires_at > NOW()
+		RETURNING token, user_id, agent_name, expires_at, used_at, created_at
+	`, token).Scan(&bt.Token, &bt.UserID, &bt.AgentName, &bt.ExpiresAt, &bt.UsedAt, &bt.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &bt, nil
+}
+
+// DeleteStaleBootstrapTokens removes tokens that expired or were used more than a day ago.
+func (r *AgentRepository) DeleteStaleBootstrapTokens(ctx context.Context) (int64, error) {
+	res, err := r.db.ExecContext(ctx, `
+		DELETE FROM agent_bootstrap_tokens
+		WHERE expires_at < NOW() - INTERVAL '1 day'
+		   OR used_at < NOW() - INTERVAL '1 day'
+	`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (r *AgentRepository) MarkBootstrapTokenUsed(ctx context.Context, token string) error {
 	_, err := r.db.ExecContext(ctx, "UPDATE agent_bootstrap_tokens SET used_at = NOW() WHERE token = $1 AND used_at IS NULL", token)
 	return err

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"time"
 
 	"github.com/dragodui/my-deploy/internal/shared/models"
 )
@@ -19,6 +18,7 @@ type AgentRepo interface {
 	CreateBootstrapToken(ctx context.Context, token, userID, agentName string) (*models.AgentBootstrapToken, error)
 	GetBootstrapToken(ctx context.Context, token string) (*models.AgentBootstrapToken, error)
 	MarkBootstrapTokenUsed(ctx context.Context, token string) error
+	ClaimBootstrapToken(ctx context.Context, token string) (*models.AgentBootstrapToken, error)
 }
 
 type AgentService struct {
@@ -81,25 +81,14 @@ func (svc *AgentService) CreateBootstrapToken(ctx context.Context, userID, agent
 }
 
 func (svc *AgentService) ExchangeBootstrapToken(ctx context.Context, token, machineID string) (*models.Agent, error) {
-	bt, err := svc.agentRepo.GetBootstrapToken(ctx, token)
+	// Claiming first makes each token single-use even under concurrent requests.
+	bt, err := svc.agentRepo.ClaimBootstrapToken(ctx, token)
 	if err != nil {
 		return nil, err
 	}
 	if bt == nil {
 		return nil, nil
 	}
-	if bt.UsedAt != nil || bt.ExpiresAt.Before(time.Now()) {
-		return nil, nil
-	}
 
-	agent, err := svc.RegisterOrGet(ctx, bt.UserID, bt.AgentName, machineID)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := svc.agentRepo.MarkBootstrapTokenUsed(ctx, token); err != nil {
-		return nil, err
-	}
-
-	return agent, nil
+	return svc.RegisterOrGet(ctx, bt.UserID, bt.AgentName, machineID)
 }

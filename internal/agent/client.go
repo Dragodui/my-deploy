@@ -78,17 +78,27 @@ func (a *Agent) connect(ctx context.Context) error {
 	// ping loop
 	go a.pingLoop(ctx, conn, &mu)
 
+	// Commands still running on this connection. Log streams are tied to the
+	// connection and can be cancelled by the server.
+	connCtx, cancelConn := context.WithCancel(ctx)
+	defer cancelConn()
+	var running sync.Map // command id -> context.CancelFunc
+
 	// read messages in a goroutine so we can select on ctx.Done
 	type readResult struct {
 		msg []byte
 		err error
 	}
-	msgCh := make(chan readResult)
+	msgCh := make(chan readResult, 1)
 
 	go func() {
 		for {
 			_, msg, err := conn.ReadMessage()
-			msgCh <- readResult{msg, err}
+			select {
+			case msgCh <- readResult{msg, err}:
+			case <-connCtx.Done():
+				return
+			}
 			if err != nil {
 				return
 			}
@@ -115,12 +125,34 @@ func (a *Agent) connect(ctx context.Context) error {
 				continue
 			}
 
-			if cmd.Type == "pong" {
+			switch cmd.Type {
+			case "pong":
+				continue
+			case "cancel":
+				var p CancelPayload
+				if err := json.Unmarshal(cmd.Payload, &p); err == nil {
+					if cancel, ok := running.LoadAndDelete(p.CommandID); ok {
+						cancel.(context.CancelFunc)()
+					}
+				}
 				continue
 			}
 
+			// Log streams end with the connection; other commands (e.g. a
+			// long image pull) keep running and report on the next one.
+			parent := ctx
+			if cmd.Type == "logs" {
+				parent = connCtx
+			}
+			cmdCtx, cancel := context.WithCancel(parent)
+			running.Store(cmd.ID, cancel)
+
 			go func(cmd Command) {
-				result := a.handler.Handle(ctx, cmd, notify, logFunc)
+				defer func() {
+					running.Delete(cmd.ID)
+					cancel()
+				}()
+				result := a.handler.Handle(cmdCtx, cmd, notify, logFunc)
 				data, _ := json.Marshal(result)
 				mu.Lock()
 				err := conn.WriteMessage(websocket.TextMessage, data)

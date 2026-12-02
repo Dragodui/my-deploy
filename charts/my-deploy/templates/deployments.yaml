@@ -59,6 +59,11 @@ spec:
               value: {{ $envVal | quote }}
             {{- end }}
 
+            {{- if $svc.hasTemplates }}
+            - name: TEMPLATES_DIR
+              value: /app/templates
+            {{- end }}
+
           {{- if $svc.hasTemplates }}
           volumeMounts:
             - name: templates-volume

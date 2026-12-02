@@ -66,7 +66,7 @@ func InstallScriptHandler(cfg *Config) http.HandlerFunc {
 			binaryURL = strings.TrimSpace(cfg.AgentBinaryURL)
 		}
 		if serverURL == "" || binaryURL == "" {
-			http.Error(w, "server install defaults are not configured", http.StatusInternalServerError)
+			http.Error(w, "agent binary URL is not configured on the server; pass binary_url", http.StatusBadRequest)
 			return
 		}
 

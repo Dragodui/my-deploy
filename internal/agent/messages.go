@@ -22,6 +22,11 @@ type ContainerPayload struct {
 	ContainerID string `json:"container_id"`
 }
 
+// CancelPayload stops a running command (e.g. a log stream).
+type CancelPayload struct {
+	CommandID string `json:"command_id"`
+}
+
 type InspectPayload struct {
 	ContainerID string `json:"container_id"`
 }

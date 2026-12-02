@@ -38,7 +38,7 @@ func main() {
 		migrationDir = "migrations/auth"
 	}
 	if err := shareddb.Migrate(db, migrationDir); err != nil {
-		log.Printf("Warning: migrations failed: %v", err)
+		log.Fatalf("migrations failed: %v", err)
 	}
 
 	// repo, service, handler
@@ -47,10 +47,17 @@ func main() {
 	handler := authsvc.NewAuthHandler(svc)
 
 	// grpc for communication between services
-	lis, _ := net.Listen("tcp", ":"+strconv.Itoa(cfg.GRPCPort))
+	lis, err := net.Listen("tcp", ":"+strconv.Itoa(cfg.GRPCPort))
+	if err != nil {
+		log.Fatalf("failed to listen for grpc: %v", err)
+	}
 	grpcServer := grpc.NewServer()
 	authpb.RegisterAuthInternalServer(grpcServer, &authsvc.AuthGRPCServer{Repo: userRepo})
-	go grpcServer.Serve(lis)
+	go func() {
+		if err := grpcServer.Serve(lis); err != nil {
+			log.Fatalf("grpc server stopped: %v", err)
+		}
+	}()
 
 	// http for gateway
 	mux := http.NewServeMux()

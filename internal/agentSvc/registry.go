@@ -11,8 +11,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	commandTimeout = 5 * time.Minute
+	writeTimeout   = 10 * time.Second
+	logBuffer      = 256
+)
+
 type AgentConn struct {
-	conn     *websocket.Conn
+	conn *websocket.Conn
+
+	writeMu sync.Mutex // serializes all writes to conn
+
 	mu       sync.Mutex
 	pending  map[string]chan agent.Result
 	progress map[string]string
@@ -28,6 +37,23 @@ func newAgentConn(conn *websocket.Conn) *AgentConn {
 	}
 }
 
+// Write sends a text message. gorilla/websocket allows one concurrent writer,
+// so every write must go through here.
+func (ac *AgentConn) Write(data []byte) error {
+	ac.writeMu.Lock()
+	defer ac.writeMu.Unlock()
+	_ = ac.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return ac.conn.WriteMessage(websocket.TextMessage, data)
+}
+
+func (ac *AgentConn) writeJSON(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return ac.Write(data)
+}
+
 func (ac *AgentConn) HandleProgress(prog agent.Progress) {
 	ac.mu.Lock()
 	ac.progress[prog.ID] = prog.Message
@@ -40,7 +66,7 @@ func (ac *AgentConn) GetProgress(cmdID string) string {
 	return ac.progress[cmdID]
 }
 
-// SendCommand sends a command to the agent and waits for a result.
+// SendCommand sends a command to the agent and waits for its result.
 func (ac *AgentConn) SendCommand(ctx context.Context, cmd agent.Command) (agent.Result, error) {
 	ch := make(chan agent.Result, 1)
 
@@ -51,22 +77,15 @@ func (ac *AgentConn) SendCommand(ctx context.Context, cmd agent.Command) (agent.
 	defer func() {
 		ac.mu.Lock()
 		delete(ac.pending, cmd.ID)
+		delete(ac.progress, cmd.ID)
 		ac.mu.Unlock()
 	}()
 
-	data, err := json.Marshal(cmd)
-	if err != nil {
-		return agent.Result{}, err
-	}
-
-	ac.mu.Lock()
-	err = ac.conn.WriteMessage(websocket.TextMessage, data)
-	ac.mu.Unlock()
-	if err != nil {
+	if err := ac.writeJSON(cmd); err != nil {
 		return agent.Result{}, fmt.Errorf("failed to send command: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
 	select {
@@ -77,11 +96,16 @@ func (ac *AgentConn) SendCommand(ctx context.Context, cmd agent.Command) (agent.
 	}
 }
 
-func (ac *AgentConn) SubscribeLogs(cmdID string) chan agent.LogChunk {
-	// create channel for last 100 logs
-	ch := make(chan agent.LogChunk, 100)
+// SendNoWait sends a command without waiting for a result.
+func (ac *AgentConn) SendNoWait(cmd agent.Command) error {
+	return ac.writeJSON(cmd)
+}
 
-	// add it to logSubs in agent
+// SubscribeLogs registers a channel for log chunks of a command. Subscribe
+// before sending the command so no chunk is lost.
+func (ac *AgentConn) SubscribeLogs(cmdID string) <-chan agent.LogChunk {
+	ch := make(chan agent.LogChunk, logBuffer)
+
 	ac.mu.Lock()
 	ac.logSubs[cmdID] = ch
 	ac.mu.Unlock()
@@ -89,34 +113,45 @@ func (ac *AgentConn) SubscribeLogs(cmdID string) chan agent.LogChunk {
 	return ch
 }
 
+// HandleLogChunk forwards a chunk to its subscriber. The send happens under
+// the lock so it cannot race with UnsubscribeLogs closing the channel.
 func (ac *AgentConn) HandleLogChunk(chunk agent.LogChunk) {
-	// find the channel for chunk
 	ac.mu.Lock()
-	ch, ok := ac.logSubs[chunk.ID]
-	ac.mu.Unlock()
+	defer ac.mu.Unlock()
 
+	ch, ok := ac.logSubs[chunk.ID]
 	if !ok {
 		return
 	}
 
-	// write to this channel (unblocking)
+	if chunk.Done {
+		// Make room so the final chunk is never dropped.
+		select {
+		case ch <- chunk:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			ch <- chunk
+		}
+		return
+	}
+
 	select {
 	case ch <- chunk:
-	default:
+	default: // slow reader: drop the line
 	}
 }
 
 func (ac *AgentConn) UnsubscribeLogs(cmdID string) {
-
-	// find channel and remove from logSubs
 	ac.mu.Lock()
-	ch := ac.logSubs[cmdID]
-	delete(ac.logSubs, cmdID)
-	ac.mu.Unlock()
+	defer ac.mu.Unlock()
 
-	// close channel
-	close(ch)
-	return
+	if ch, ok := ac.logSubs[cmdID]; ok {
+		delete(ac.logSubs, cmdID)
+		close(ch)
+	}
 }
 
 // HandleResult routes a result to the waiting sender.
@@ -127,18 +162,36 @@ func (ac *AgentConn) HandleResult(result agent.Result) {
 	ac.mu.Unlock()
 
 	if ok {
-		ch <- result
+		select {
+		case ch <- result:
+		default:
+		}
+	}
+}
+
+// closeSubscribers ends all log streams when the agent disconnects.
+func (ac *AgentConn) closeSubscribers() {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	for id, ch := range ac.logSubs {
+		select {
+		case ch <- agent.LogChunk{Type: "logs", ID: id, Done: true, Error: "agent disconnected"}:
+		default:
+		}
+		close(ch)
+		delete(ac.logSubs, id)
 	}
 }
 
 func (ac *AgentConn) Close() {
+	ac.closeSubscribers()
 	ac.conn.Close()
 }
 
-// AgentRegistry tracks connected agents by token.
+// AgentRegistry tracks connected agents by agent ID.
 type AgentRegistry struct {
 	mu     sync.RWMutex
-	agents map[string]*AgentConn // key = agent token
+	agents map[string]*AgentConn
 }
 
 func NewAgentRegistry() *AgentRegistry {
@@ -147,23 +200,29 @@ func NewAgentRegistry() *AgentRegistry {
 	}
 }
 
-func (r *AgentRegistry) Register(token string, conn *websocket.Conn) *AgentConn {
+// Register stores a new connection for the agent, closing an older one.
+func (r *AgentRegistry) Register(agentID string, conn *websocket.Conn) *AgentConn {
 	ac := newAgentConn(conn)
 
 	r.mu.Lock()
-	// close old connection if exists
-	if old, ok := r.agents[token]; ok {
+	old, hadOld := r.agents[agentID]
+	r.agents[agentID] = ac
+	r.mu.Unlock()
+
+	if hadOld {
 		old.Close()
 	}
-	r.agents[token] = ac
-	r.mu.Unlock()
 
 	return ac
 }
 
-func (r *AgentRegistry) Unregister(token string) {
+// Unregister removes the agent only if ac is still its current connection,
+// so a closing old connection cannot remove a newer one.
+func (r *AgentRegistry) Unregister(agentID string, ac *AgentConn) {
 	r.mu.Lock()
-	delete(r.agents, token)
+	if r.agents[agentID] == ac {
+		delete(r.agents, agentID)
+	}
 	r.mu.Unlock()
 }
 

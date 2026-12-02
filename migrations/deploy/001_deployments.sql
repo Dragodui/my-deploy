@@ -1,4 +1,4 @@
-CREATE TABLE deployments (
+CREATE TABLE IF NOT EXISTS deployments (
     id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     agent_id      UUID NOT NULL,
     name          TEXT NOT NULL,

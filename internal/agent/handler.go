@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
@@ -191,7 +192,10 @@ func (h *Handler) handleRemove(ctx context.Context, cmd Command) Result {
 		return Result{Type: "result", ID: cmd.ID, Success: false, Error: "invalid payload: " + err.Error()}
 	}
 
-	if _, err := h.docker.ContainerRemove(ctx, p.ContainerID, client.ContainerRemoveOptions{}); err != nil {
+	if _, err := h.docker.ContainerRemove(ctx, p.ContainerID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such container") {
+			return Result{Type: "result", ID: cmd.ID, Success: true, ContainerID: p.ContainerID}
+		}
 		return Result{Type: "result", ID: cmd.ID, Success: false, Error: err.Error()}
 	}
 
@@ -205,17 +209,36 @@ func (h *Handler) handleLogs(ctx context.Context, cmd Command, logFunc LogFunc) 
 	}
 	reader, err := h.docker.ContainerLogs(ctx, p.ContainerID, client.ContainerLogsOptions{Follow: true, ShowStdout: true, ShowStderr: true, Tail: "100", Timestamps: true})
 	if err != nil {
-		return Result{Type: "result", ID: cmd.ID, Success: false, Error: "invalid payload: " + err.Error()}
+		logFunc(LogChunk{Type: "logs", ID: cmd.ID, Done: true, Error: err.Error()})
+		return Result{Type: "result", ID: cmd.ID, Success: false, Error: err.Error()}
 	}
 	defer reader.Close()
 
-	scanner := bufio.NewScanner(reader)
+	// Containers without a TTY multiplex stdout/stderr with 8-byte frame
+	// headers; demultiplex them, otherwise pass the stream through.
+	pr, pw := io.Pipe()
+	go func() {
+		var copyErr error
+		inspect, inspectErr := h.docker.ContainerInspect(ctx, p.ContainerID, client.ContainerInspectOptions{})
+		if inspectErr == nil && inspect.Container.Config != nil && inspect.Container.Config.Tty {
+			_, copyErr = io.Copy(pw, reader)
+		} else {
+			_, copyErr = stdcopy.StdCopy(pw, pw, reader)
+		}
+		pw.CloseWithError(copyErr)
+	}()
+
+	scanner := bufio.NewScanner(pr)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
-		logFunc(LogChunk{Type: "logs", ID: cmd.ID, Data: line})
+		logFunc(LogChunk{Type: "logs", ID: cmd.ID, Data: scanner.Text()})
 	}
 
-	logFunc(LogChunk{Type: "logs", ID: cmd.ID, Done: true})
+	errText := ""
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		errText = err.Error()
+	}
+	logFunc(LogChunk{Type: "logs", ID: cmd.ID, Done: true, Error: errText})
 	return Result{Type: "result", ID: cmd.ID, Success: true}
 }
 

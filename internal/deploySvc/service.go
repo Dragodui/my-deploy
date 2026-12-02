@@ -3,103 +3,234 @@ package deploysvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"maps"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
 	"sync"
 	"time"
-
-	"maps"
 
 	"github.com/dragodui/my-deploy/internal/shared/models"
 	agentpb "github.com/dragodui/my-deploy/internal/shared/proto/agentpb/proto"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
 	agentCreateTimeout   = 10 * time.Minute
 	agentCommandTimeout  = 30 * time.Second
 	agentProgressTimeout = 5 * time.Second
+
+	StatusDeploying = "deploying"
+	StatusRunning   = "running"
+	StatusExited    = "exited"
+	StatusError     = "error"
 )
+
+var (
+	ErrNotFound      = errors.New("deployment not found")
+	ErrAgentNotFound = errors.New("agent not found")
+	ErrAgentOffline  = errors.New("agent is offline")
+	ErrBusy          = errors.New("deployment is being deployed, try again when it finishes")
+	ErrNoContainer   = errors.New("deployment has no container")
+)
+
+// ValidationError is a bad request with a message for the user.
+type ValidationError struct{ Msg string }
+
+func (e *ValidationError) Error() string { return e.Msg }
+
+// AgentError is a failure reported by the agent itself.
+type AgentError struct{ Msg string }
+
+func (e *AgentError) Error() string { return "agent: " + e.Msg }
+
+// Same rule the agent applies to container names.
+var deployNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
 
 type DeployRepo interface {
 	Create(ctx context.Context, d *models.Deployment) (*models.Deployment, error)
 	GetByID(ctx context.Context, id string) (*models.Deployment, error)
 	ListByAgent(ctx context.Context, agentID string) ([]models.Deployment, error)
-	UpdateStatus(ctx context.Context, id, status string) error
 	UpdateContainerID(ctx context.Context, id, containerID string) error
+	SetResult(ctx context.Context, id, status, errText string) error
 	Update(ctx context.Context, id string, params models.UpdateDeploymentReq) error
 	Delete(ctx context.Context, id string) error
+	MarkInterrupted(ctx context.Context) (int64, error)
 }
 
-func mapToEnv(defaults, overrides map[string]string) []string {
-	env := map[string]string{}
-
-	maps.Copy(env, defaults)
-
-	maps.Copy(env, overrides)
-
-	var result []string
-	for k, v := range env {
-		result = append(result, k+"="+v)
-	}
-
-	return result
+type TemplateGetter interface {
+	Get(id string) (*models.AppTemplate, bool)
 }
 
 func mergeEnv(defaults, overrides map[string]string) map[string]string {
 	merged := make(map[string]string, len(defaults)+len(overrides))
-	for k, v := range defaults {
-		merged[k] = v
-	}
-	for k, v := range overrides {
-		merged[k] = v
-	}
+	maps.Copy(merged, defaults)
+	maps.Copy(merged, overrides)
 	return merged
+}
+
+// envList turns a map into sorted KEY=VALUE pairs.
+func envList(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// envMap parses KEY=VALUE pairs.
+func envMap(list []string) (map[string]string, error) {
+	env := make(map[string]string, len(list))
+	for _, item := range list {
+		k, v, ok := strings.Cut(item, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, &ValidationError{fmt.Sprintf("invalid env entry %q, expected KEY=VALUE", item)}
+		}
+		env[k] = v
+	}
+	return env, nil
 }
 
 type deployTask struct {
 	cmdID   string
 	agentID string
 }
+
 type DeployService struct {
 	repo        DeployRepo
 	agentClient agentpb.AgentInternalClient
-	templates   TemplateClient
-	cmdMap      sync.Map
+	templates   TemplateGetter
+	tasks       sync.Map // deployment id -> deployTask
 }
 
-func NewDeployService(repo DeployRepo, agentClient agentpb.AgentInternalClient, templates TemplateClient) *DeployService {
+func NewDeployService(repo DeployRepo, agentClient agentpb.AgentInternalClient, templates TemplateGetter) *DeployService {
 	return &DeployService{repo: repo, agentClient: agentClient, templates: templates}
 }
 
-// Create sends a deploy command to the connected agent.
-func (svc *DeployService) Create(ctx context.Context, agentID string, req models.DeployRequest) (*models.Deployment, error) {
+// RecoverInterrupted marks deployments that were in progress when the
+// service stopped as failed (their progress lived only in memory).
+func (svc *DeployService) RecoverInterrupted(ctx context.Context) error {
+	n, err := svc.repo.MarkInterrupted(ctx)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		log.Printf("marked %d interrupted deployments as failed", n)
+	}
+	return nil
+}
+
+// ---------- access ----------
+
+// checkAgent verifies that agentID belongs to userID.
+func (svc *DeployService) checkAgent(ctx context.Context, userID, agentID string) error {
+	if agentID == "" || userID == "" {
+		return ErrAgentNotFound
+	}
+	ag, err := svc.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{Id: agentID})
+	if status.Code(err) == codes.NotFound {
+		return ErrAgentNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("agent lookup: %w", err)
+	}
+	if ag == nil || ag.UserId != userID {
+		return ErrAgentNotFound
+	}
+	return nil
+}
+
+// owned loads a deployment that belongs to userID.
+func (svc *DeployService) owned(ctx context.Context, userID, id string) (*models.Deployment, error) {
+	d, err := svc.repo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
+		return nil, ErrNotFound
+	}
+	if err := svc.checkAgent(ctx, userID, d.AgentID); err != nil {
+		if errors.Is(err, ErrAgentNotFound) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return d, nil
+}
+
+// ---------- agent commands ----------
+
+func containerPayload(containerID string) []byte {
+	b, _ := json.Marshal(map[string]string{"container_id": containerID})
+	return b
+}
+
+// run sends a command and treats an unsuccessful result as an error.
+func (svc *DeployService) run(ctx context.Context, agentID, cmdType, cmdID string, payload []byte) (*agentpb.SendCommandResponse, error) {
+	if cmdID == "" {
+		cmdID = uuid.New().String()
+	}
+	res, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
+		AgentId: agentID,
+		Cmd:     &agentpb.Command{Type: cmdType, Id: cmdID, Payload: payload},
+	})
+	if status.Code(err) == codes.Unavailable {
+		return nil, ErrAgentOffline
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !res.Success {
+		return res, &AgentError{Msg: res.Error}
+	}
+	return res, nil
+}
+
+func (svc *DeployService) removeContainer(ctx context.Context, agentID, containerID string) error {
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
+	_, err := svc.run(ctx, agentID, "remove", "", containerPayload(containerID))
+	return err
+}
+
+// ---------- create / redeploy ----------
+
+// buildPayload turns a deployment request into the agent's create payload.
+func (svc *DeployService) buildPayload(req models.DeployRequest) (*models.CreatePayload, error) {
+	if !deployNamePattern.MatchString(req.Name) {
+		return nil, &ValidationError{"name must start with a letter or digit and contain only letters, digits, '_', '.', '-' (max 128)"}
+	}
 
 	var tpl *models.AppTemplate
-	if req.AppID != nil {
+	if req.AppID != nil && *req.AppID != "" {
 		var found bool
 		tpl, found = svc.templates.Get(*req.AppID)
 		if !found {
-			return nil, fmt.Errorf("not found template with id: %s", *req.AppID)
+			return nil, &ValidationError{fmt.Sprintf("template %q not found", *req.AppID)}
 		}
 	}
 
-	// build payload for agent
-	payload := models.CreatePayload{
-		Name: req.Name,
-	}
+	payload := models.CreatePayload{Name: req.Name}
 
-	// image
-	if tpl != nil {
+	switch {
+	case tpl != nil:
 		payload.Image = tpl.Image
 		payload.Env = mergeEnv(tpl.Env, req.Env)
-	} else if req.Image != nil {
-		payload.Image = *req.Image
+	case req.Image != nil && strings.TrimSpace(*req.Image) != "":
+		payload.Image = strings.TrimSpace(*req.Image)
 		payload.Env = req.Env
-	} else {
-		return nil, fmt.Errorf("image not specified")
+	default:
+		return nil, &ValidationError{"image or app_id is required"}
 	}
 
-	// ports
 	if tpl != nil && len(tpl.Ports) > 0 {
 		for _, p := range tpl.Ports {
 			hostPort := p.Container
@@ -108,34 +239,23 @@ func (svc *DeployService) Create(ctx context.Context, agentID string, req models
 					hostPort = pb.HostPort
 				}
 			}
-			payload.Ports = append(payload.Ports, models.PortBinding{
-				HostPort:      hostPort,
-				ContainerPort: p.Container,
-			})
+			payload.Ports = append(payload.Ports, models.PortBinding{HostPort: hostPort, ContainerPort: p.Container})
 		}
 	} else {
-		for _, pb := range req.Ports {
-			payload.Ports = append(payload.Ports, models.PortBinding{
-				HostPort:      pb.HostPort,
-				ContainerPort: pb.ContainerPort,
-			})
-		}
+		payload.Ports = append(payload.Ports, req.Ports...)
 	}
 
-	// volumes
-	if tpl != nil && len(tpl.Volumes) > 0 {
+	if tpl != nil {
 		for _, vol := range tpl.Volumes {
 			payload.Volumes = append(payload.Volumes, models.VolumeBinding{
 				HostPath:      fmt.Sprintf("/var/lib/mydeploy/%s/%s", req.Name, vol.Name),
 				ContainerPath: vol.ContainerPath,
 			})
 		}
-	}
-
-	// resources
-	if tpl != nil && tpl.Resources != nil {
-		payload.Memory = tpl.Resources.Memory
-		payload.CPU = tpl.Resources.CPU
+		if tpl.Resources != nil {
+			payload.Memory = tpl.Resources.Memory
+			payload.CPU = tpl.Resources.CPU
+		}
 	}
 	if req.Memory != "" {
 		payload.Memory = req.Memory
@@ -144,249 +264,297 @@ func (svc *DeployService) Create(ctx context.Context, agentID string, req models
 		payload.CPU = req.CPU
 	}
 
-	payloadJSON, err := json.Marshal(payload)
+	return &payload, nil
+}
+
+// payloadFromDeployment rebuilds the create payload from a stored deployment.
+// Volumes keep their stored host paths, so renaming does not lose data.
+func payloadFromDeployment(d *models.Deployment) (*models.CreatePayload, error) {
+	env, err := envMap(d.Env)
+	if err != nil {
+		return nil, err
+	}
+	return &models.CreatePayload{
+		Name:    d.Name,
+		Image:   d.Image,
+		Env:     env,
+		Ports:   d.Ports,
+		Volumes: d.Volumes,
+		Memory:  d.Memory,
+		CPU:     d.CPU,
+	}, nil
+}
+
+// launch runs the deployment on the agent in the background. When
+// oldContainerID is set, that container is removed from oldAgentID first.
+func (svc *DeployService) launch(deployID, agentID string, payload *models.CreatePayload, oldAgentID, oldContainerID string) {
+	cmdID := uuid.New().String()
+	svc.tasks.Store(deployID, deployTask{cmdID: cmdID, agentID: agentID})
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), agentCreateTimeout)
+		defer cancel()
+		defer svc.tasks.Delete(deployID)
+
+		fail := func(err error) {
+			log.Printf("[ERROR] deployment %s: %v", deployID, err)
+			if e := svc.repo.SetResult(ctx, deployID, StatusError, err.Error()); e != nil {
+				log.Printf("[ERROR] deployment %s: save status: %v", deployID, e)
+			}
+		}
+
+		if oldContainerID != "" {
+			if err := svc.removeContainer(ctx, oldAgentID, oldContainerID); err != nil {
+				fail(fmt.Errorf("remove old container: %w", err))
+				return
+			}
+			if err := svc.repo.UpdateContainerID(ctx, deployID, ""); err != nil {
+				fail(err)
+				return
+			}
+		}
+
+		payloadJSON, err := json.Marshal(payload)
+		if err != nil {
+			fail(err)
+			return
+		}
+
+		res, err := svc.run(ctx, agentID, "create", cmdID, payloadJSON)
+		if res != nil && res.ContainerId != "" {
+			// Created but maybe not started: keep the id so it can be managed.
+			_ = svc.repo.UpdateContainerID(ctx, deployID, res.ContainerId)
+		}
+		if err != nil {
+			fail(err)
+			return
+		}
+		if err := svc.repo.SetResult(ctx, deployID, StatusRunning, ""); err != nil {
+			log.Printf("[ERROR] deployment %s: save status: %v", deployID, err)
+		}
+	}()
+}
+
+// Create stores a deployment and starts it on the agent.
+func (svc *DeployService) Create(ctx context.Context, userID, agentID string, req models.DeployRequest) (*models.Deployment, error) {
+	if err := svc.checkAgent(ctx, userID, agentID); err != nil {
+		return nil, err
+	}
+
+	payload, err := svc.buildPayload(req)
 	if err != nil {
 		return nil, err
 	}
 
-	var ports []models.PortBinding
-	for _, p := range payload.Ports {
-		ports = append(ports, models.PortBinding{HostPort: p.HostPort, ContainerPort: p.ContainerPort})
-	}
-
-	// create cmd task
-	cmdID := uuid.New().String()
-	deploy := &models.Deployment{
-		AgentID:     agentID,
-		Name:        req.Name,
-		AppID:       req.AppID,
-		Image:       payload.Image,
-		ContainerID: nil,
-		Ports:       ports,
-		Env:         mapToEnv(payload.Env, nil),
-		Status:      "deploying",
-	}
-
-	saved, err := svc.repo.Create(ctx, deploy)
+	saved, err := svc.repo.Create(ctx, &models.Deployment{
+		AgentID: agentID,
+		Name:    payload.Name,
+		AppID:   req.AppID,
+		Image:   payload.Image,
+		Ports:   payload.Ports,
+		Volumes: payload.Volumes,
+		Env:     envList(payload.Env),
+		Memory:  payload.Memory,
+		CPU:     payload.CPU,
+		Status:  StatusDeploying,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create deployment: %w", err)
 	}
 
-	svc.cmdMap.Store(saved.ID, deployTask{
-		cmdID, agentID,
-	})
-
-	go func() {
-		localCtx, cancel := context.WithTimeout(context.Background(), agentCreateTimeout)
-		defer cancel()
-		defer svc.cmdMap.Delete(saved.ID)
-		result, err := svc.agentClient.SendCommand(localCtx, &agentpb.SendCommandRequest{
-			AgentId: agentID,
-			Cmd: &agentpb.Command{
-				Type:    "create",
-				Id:      cmdID,
-				Payload: payloadJSON,
-			},
-		})
-		if err != nil {
-			svc.UpdateStatus(localCtx, saved.ID, "error")
-			return
-		}
-		if !result.Success {
-			svc.UpdateStatus(localCtx, saved.ID, "error")
-			return
-		}
-		svc.UpdateContainerID(localCtx, saved.ID, result.ContainerId)
-		svc.UpdateStatus(localCtx, saved.ID, "running")
-	}()
-
+	svc.launch(saved.ID, agentID, payload, "", "")
 	return saved, nil
 }
 
-func (svc *DeployService) InspectDeployment(ctx context.Context, id string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
-	defer cancel()
-
-	deploy, err := svc.repo.GetByID(ctx, id)
+// Update changes a deployment. If anything that affects the container
+// changed, the container is recreated (on the new agent when moved).
+func (svc *DeployService) Update(ctx context.Context, userID, id string, params models.UpdateDeploymentReq) (*models.Deployment, error) {
+	d, err := svc.owned(ctx, userID, id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if deploy == nil {
-		return "", fmt.Errorf("deployment not found")
-	}
-
-	if deploy.ContainerID == nil || *deploy.ContainerID == "" {
-		return "", fmt.Errorf("no container inside deploy found")
+	if d.Status == StatusDeploying {
+		return nil, ErrBusy
 	}
 
-	res, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
-		Cmd: &agentpb.Command{
-			Type:    "inspect",
-			Id:      uuid.New().String(),
-			Payload: []byte(fmt.Sprintf(`{"container_id":"%s"}`, *deploy.ContainerID)),
-		},
-		AgentId: deploy.AgentID,
-	})
+	next := *d
+	if params.Name != nil {
+		next.Name = strings.TrimSpace(*params.Name)
+		if !deployNamePattern.MatchString(next.Name) {
+			return nil, &ValidationError{"invalid name"}
+		}
+	}
+	if params.Image != nil {
+		next.Image = strings.TrimSpace(*params.Image)
+		if next.Image == "" {
+			return nil, &ValidationError{"image must not be empty"}
+		}
+	}
+	if params.Ports != nil {
+		next.Ports = params.Ports
+	}
+	if params.Env != nil {
+		env, err := envMap(params.Env)
+		if err != nil {
+			return nil, err
+		}
+		next.Env = envList(env)
+	}
+	if params.AgentID != nil && *params.AgentID != d.AgentID {
+		// Moving to another agent: it must belong to the same user.
+		if err := svc.checkAgent(ctx, userID, *params.AgentID); err != nil {
+			return nil, err
+		}
+		next.AgentID = *params.AgentID
+	}
 
+	changed := next.Name != d.Name || next.Image != d.Image || next.AgentID != d.AgentID ||
+		!slices.Equal(next.Ports, d.Ports) || !slices.Equal(next.Env, d.Env)
+	if !changed {
+		return d, nil
+	}
+
+	payload, err := payloadFromDeployment(&next)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return res.Status, nil
+	normalized := models.UpdateDeploymentReq{
+		Name:    &next.Name,
+		Image:   &next.Image,
+		Ports:   next.Ports,
+		Env:     next.Env,
+		AgentID: &next.AgentID,
+	}
+	if err := svc.repo.Update(ctx, id, normalized); err != nil {
+		return nil, err
+	}
+	if err := svc.repo.SetResult(ctx, id, StatusDeploying, ""); err != nil {
+		return nil, err
+	}
+
+	oldContainer := ""
+	if d.ContainerID != nil {
+		oldContainer = *d.ContainerID
+	}
+	svc.launch(id, next.AgentID, payload, d.AgentID, oldContainer)
+
+	return svc.repo.GetByID(ctx, id)
 }
 
-func (svc *DeployService) GetProgress(ctx context.Context, deployID string) string {
+// ---------- queries ----------
+
+func (svc *DeployService) progress(ctx context.Context, deployID string) string {
+	v, ok := svc.tasks.Load(deployID)
+	if !ok {
+		return ""
+	}
+	task := v.(deployTask)
+
 	ctx, cancel := context.WithTimeout(ctx, agentProgressTimeout)
 	defer cancel()
-
-	deploy, ok := svc.cmdMap.Load(deployID)
-	if !ok {
-		return "error"
-	}
-
-	task := deploy.(deployTask)
-	res, err := svc.agentClient.GetProgress(ctx, &agentpb.GetProgressRequest{
-		CmdId:   task.cmdID,
-		AgentId: task.agentID,
-	})
-
+	res, err := svc.agentClient.GetProgress(ctx, &agentpb.GetProgressRequest{CmdId: task.cmdID, AgentId: task.agentID})
 	if err != nil {
-		return "error"
+		return ""
 	}
-
 	return res.Progress
 }
 
-func (svc *DeployService) GetByID(ctx context.Context, id string) (*models.Deployment, error) {
-	return svc.repo.GetByID(ctx, id)
+// Get returns a deployment with live progress or container state.
+func (svc *DeployService) Get(ctx context.Context, userID, id string) (*models.Deployment, error) {
+	d, err := svc.owned(ctx, userID, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if d.Status == StatusDeploying {
+		d.Progress = svc.progress(ctx, id)
+	} else if d.ContainerID != nil && *d.ContainerID != "" {
+		ictx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+		res, err := svc.run(ictx, d.AgentID, "inspect", "", containerPayload(*d.ContainerID))
+		cancel()
+		if err == nil && res.Status != "" {
+			d.Status = res.Status
+		}
+	}
+	return d, nil
 }
 
-func (svc *DeployService) ListByAgent(ctx context.Context, agentID string) ([]models.Deployment, error) {
+func (svc *DeployService) ListByAgent(ctx context.Context, userID, agentID string) ([]models.Deployment, error) {
+	if err := svc.checkAgent(ctx, userID, agentID); err != nil {
+		return nil, err
+	}
 	return svc.repo.ListByAgent(ctx, agentID)
 }
 
-func (svc *DeployService) UpdateStatus(ctx context.Context, id, status string) error {
-	return svc.repo.UpdateStatus(ctx, id, status)
-}
+// ---------- container actions ----------
 
-func (svc *DeployService) UpdateContainerID(ctx context.Context, id, containerID string) error {
-	return svc.repo.UpdateContainerID(ctx, id, containerID)
-}
-
-func (svc *DeployService) Update(ctx context.Context, userID, id string, params models.UpdateDeploymentReq) (*models.Deployment, error) {
-	deploy, err := svc.repo.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if deploy == nil {
-		return nil, fmt.Errorf("deployment not found")
-	}
-
-	agent, err := svc.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{
-		Id: deploy.AgentID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if agent == nil {
-		return nil, fmt.Errorf("agent not found")
-	}
-
-	if agent.UserId != userID {
-		return nil, fmt.Errorf("invalid user id")
-	}
-
-	if err := svc.repo.Update(ctx, id, params); err != nil {
-		return nil, err
-	}
-
-	return svc.repo.GetByID(ctx, id)
-}
-
-func (svc *DeployService) Delete(ctx context.Context, userID, id string) error {
-	deploy, err := svc.repo.GetByID(ctx, id)
+func (svc *DeployService) containerAction(ctx context.Context, userID, id, action, newStatus string) error {
+	d, err := svc.owned(ctx, userID, id)
 	if err != nil {
 		return err
 	}
-	if deploy == nil {
-		return fmt.Errorf("deployment not found")
+	if d.Status == StatusDeploying {
+		return ErrBusy
+	}
+	if d.ContainerID == nil || *d.ContainerID == "" {
+		return ErrNoContainer
 	}
 
-	agent, err := svc.agentClient.GetAgent(ctx, &agentpb.GetAgentRequest{
-		Id: deploy.AgentID,
-	})
+	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
+	defer cancel()
+	if _, err := svc.run(ctx, d.AgentID, action, "", containerPayload(*d.ContainerID)); err != nil {
+		return err
+	}
+	return svc.repo.SetResult(ctx, id, newStatus, "")
+}
+
+func (svc *DeployService) Start(ctx context.Context, userID, id string) error {
+	return svc.containerAction(ctx, userID, id, "start", StatusRunning)
+}
+
+func (svc *DeployService) Stop(ctx context.Context, userID, id string) error {
+	return svc.containerAction(ctx, userID, id, "stop", StatusExited)
+}
+
+// Delete removes the container and the deployment. With force the record is
+// removed even if the container could not be (e.g. the agent is gone).
+func (svc *DeployService) Delete(ctx context.Context, userID, id string, force bool) error {
+	d, err := svc.owned(ctx, userID, id)
 	if err != nil {
 		return err
 	}
-	if agent == nil {
-		return fmt.Errorf("agent not found")
-	}
-	if agent.UserId != userID {
-		return fmt.Errorf("invalid user id")
+	if d.Status == StatusDeploying && !force {
+		return ErrBusy
 	}
 
-	if deploy.ContainerID != nil && *deploy.ContainerID != "" {
-		svc.rollbackContainer(ctx, deploy.AgentID, *deploy.ContainerID)
+	if d.ContainerID != nil && *d.ContainerID != "" {
+		if err := svc.removeContainer(ctx, d.AgentID, *d.ContainerID); err != nil {
+			if !force {
+				return err
+			}
+			log.Printf("[WARN] deployment %s: container not removed (forced delete): %v", id, err)
+		}
 	}
 
 	return svc.repo.Delete(ctx, id)
 }
 
-func (svc *DeployService) rollbackContainer(ctx context.Context, agentID, containerID string) error {
-	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
-	defer cancel()
+// ---------- logs ----------
 
-	if _, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
-		Cmd: &agentpb.Command{
-			Type:    "stop",
-			Id:      uuid.New().String(),
-			Payload: []byte(fmt.Sprintf(`{"container_id":"%s"}`, containerID)),
-		},
-		AgentId: agentID,
-	}); err != nil {
-		return nil
+// OpenLogs starts following the container logs. Cancel ctx to stop.
+func (svc *DeployService) OpenLogs(ctx context.Context, userID, id string) (agentpb.AgentInternal_StreamLogsClient, error) {
+	d, err := svc.owned(ctx, userID, id)
+	if err != nil {
+		return nil, err
+	}
+	if d.ContainerID == nil || *d.ContainerID == "" {
+		return nil, ErrNoContainer
 	}
 
-	_, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
-		Cmd: &agentpb.Command{
-			Type:    "remove",
-			Id:      uuid.New().String(),
-			Payload: []byte(fmt.Sprintf(`{"container_id":"%s"}`, containerID)),
-		},
-		AgentId: agentID,
-	})
-
-	return err
-}
-
-func (svc *DeployService) Start(ctx context.Context, containerID, agentID string) error {
-	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
-	defer cancel()
-
-	_, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
-		Cmd: &agentpb.Command{
-			Type:    "start",
-			Id:      uuid.New().String(),
-			Payload: []byte(fmt.Sprintf(`{"container_id":"%s"}`, containerID)),
-		},
-		AgentId: agentID,
-	})
-
-	return err
-}
-
-func (svc *DeployService) Stop(ctx context.Context, containerID, agentID string) error {
-	ctx, cancel := context.WithTimeout(ctx, agentCommandTimeout)
-	defer cancel()
-
-	_, err := svc.agentClient.SendCommand(ctx, &agentpb.SendCommandRequest{
-		Cmd: &agentpb.Command{
-			Type:    "stop",
-			Id:      uuid.New().String(),
-			Payload: []byte(fmt.Sprintf(`{"container_id":"%s"}`, containerID)),
-		},
-		AgentId: agentID,
-	})
-
-	return err
+	stream, err := svc.agentClient.StreamLogs(ctx, &agentpb.StreamLogsRequest{AgentId: d.AgentID, ContainerId: *d.ContainerID})
+	if status.Code(err) == codes.Unavailable {
+		return nil, ErrAgentOffline
+	}
+	return stream, err
 }

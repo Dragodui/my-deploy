@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -32,7 +33,7 @@ func main() {
 		migrationDir = "migrations/deploy"
 	}
 	if err := shareddb.Migrate(db, migrationDir); err != nil {
-		log.Printf("Warning: migrations failed: %v", err)
+		log.Fatalf("migrations failed: %v", err)
 	}
 
 	// repo, service, handler
@@ -40,8 +41,11 @@ func main() {
 	templateClient := deploysvc.NewTemplateClient(cfg.TemplateURL)
 	repo := deploysvc.NewDeployRepository(db)
 
-	svc := deploysvc.NewDeployService(repo, agentClient, *templateClient)
-	handler := deploysvc.NewDeployHandler(svc, agentClient)
+	svc := deploysvc.NewDeployService(repo, agentClient, templateClient)
+	if err := svc.RecoverInterrupted(context.Background()); err != nil {
+		log.Fatalf("failed to recover interrupted deployments: %v", err)
+	}
+	handler := deploysvc.NewDeployHandler(svc)
 
 	// http for gateway
 	mux := http.NewServeMux()
@@ -56,6 +60,7 @@ func main() {
 	mux.HandleFunc("POST /api/deployments/{id}/start", handler.Start)
 	mux.HandleFunc("POST /api/deployments/{id}/stop", handler.Stop)
 	mux.HandleFunc("PATCH /api/deployments/{id}", handler.Update)
+	mux.HandleFunc("GET /ws/logs/{id}", handler.Logs)
 
 	log.Printf("Starting HTTP server on port %d...", cfg.Port)
 	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {

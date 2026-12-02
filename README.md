@@ -38,7 +38,20 @@ The easiest way to start all services and databases:
 docker compose up --build
 ```
 
-The Gateway will be available at `http://localhost:8080`.
+The Gateway will be available at `http://localhost:8080`. Optional variables:
+`JWT_SECRET`, `PUBLIC_URL`, `AGENT_BINARY_URL` (needed only for the remote
+installer) and `GATEWAY_PORT`.
+
+### Deployments API notes
+
+- `PATCH /api/deployments/{id}` updates name, image, ports, env or `agent_id`
+  (moving to another of your agents) and recreates the container when anything
+  changed. Volumes keep their host paths.
+- `DELETE /api/deployments/{id}` removes the container first. If the agent is
+  offline the call fails with `503`; add `?force=true` to delete the record
+  anyway (the container stays on the server).
+- Logs stream over `GET /ws/logs/{id}` (JWT in the `Authorization` header).
+- Failures are stored in the deployment's `error` field.
 
 ### Remote Agent Install
 
@@ -129,7 +142,7 @@ To deploy the full stack into a local Kubernetes cluster:
 
 ## Database Migrations
 
-The system features an automatic migration system. Upon startup, each service checks its respective migration directory and applies any missing `.sql` files:
+Upon startup, each service applies the `.sql` files from its migration directory that are not yet recorded in its `schema_migrations` table (each file once, in a transaction):
 
 - **Auth**: `migrations/auth/` -> `auth_db`
 - **Agent**: `migrations/agent/` -> `agent_db`

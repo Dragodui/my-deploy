@@ -42,6 +42,15 @@ func jwtToUserID(jwtSecret string, next http.Handler) http.Handler {
 	})
 }
 
+// stripIdentity removes X-User-ID sent by clients. Downstream services trust
+// this header, so only jwtToUserID may set it.
+func stripIdentity(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-User-ID")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	cfg := gateway.LoadConfig()
 
@@ -76,15 +85,16 @@ func main() {
 	mux.Handle("GET /api/deployments/", jwtToUserID(cfg.JWTSecret, deployProxy))
 	mux.Handle("DELETE /api/deployments/", jwtToUserID(cfg.JWTSecret, deployProxy))
 	mux.Handle("POST /api/deployments/", jwtToUserID(cfg.JWTSecret, deployProxy))
+	mux.Handle("PATCH /api/deployments/", jwtToUserID(cfg.JWTSecret, deployProxy))
 
 	// template routes
 	mux.Handle("GET /api/templates", jwtToUserID(cfg.JWTSecret, templateProxy))
 
-	// deploy logs websocket
-	mux.Handle("GET /ws/logs/", gateway.WSProxy(cfg.DeployURL))
+	// deploy logs websocket (the CLI sends its JWT in the Authorization header)
+	mux.Handle("GET /ws/logs/", jwtToUserID(cfg.JWTSecret, gateway.WSProxy(cfg.DeployURL)))
 
 	log.Printf("gateway starting on port %d", cfg.Port)
-	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), mux).ListenAndServe(); err != nil {
+	if err := sharedhttp.NewServer(":"+strconv.Itoa(cfg.Port), stripIdentity(mux)).ListenAndServe(); err != nil {
 		log.Fatalf("failed to start http server: %v", err)
 	}
 }

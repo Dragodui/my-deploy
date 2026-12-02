@@ -3,6 +3,7 @@ package authsvc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 
@@ -14,6 +15,24 @@ type AuthServicer interface {
 	SignUp(ctx context.Context, email, name, password string) (string, string, error)
 	SignIn(ctx context.Context, email, password string) (string, string, error)
 	Me(ctx context.Context, userID string) (*models.User, error)
+}
+
+// writeError maps service errors to HTTP responses without leaking internals.
+func writeError(w http.ResponseWriter, op string, err error) {
+	var vErr *ValidationError
+	switch {
+	case errors.As(err, &vErr):
+		http.Error(w, vErr.Msg, http.StatusBadRequest)
+	case errors.Is(err, ErrUserExists):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, ErrInvalidCredentials):
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+	case errors.Is(err, ErrUserNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	default:
+		log.Printf("[ERROR] auth.%s: %v", op, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}
 }
 
 type AuthHandler struct {
@@ -35,6 +54,7 @@ func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 
 	var req signUpReq
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
@@ -48,7 +68,7 @@ func (h *AuthHandler) SignUp(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, "SignUp", err)
 		return
 	}
 
@@ -74,8 +94,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.svc.Me(r.Context(), userID)
 	if err != nil {
-		log.Printf("[ERROR] auth.Me: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeError(w, "Me", err)
 		return
 	}
 
@@ -101,6 +120,7 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 
 	var req signInReq
 
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
@@ -113,7 +133,7 @@ func (h *AuthHandler) SignIn(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, "SignIn", err)
 		return
 	}
 

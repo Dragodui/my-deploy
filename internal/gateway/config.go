@@ -34,10 +34,8 @@ func LoadConfig() *Config {
 		log.Fatal("PUBLIC_URL is required")
 	}
 
+	// Optional: without it the remote installer needs an explicit binary_url.
 	agentBinaryURL := os.Getenv("AGENT_BINARY_URL")
-	if agentBinaryURL == "" {
-		log.Fatal("AGENT_BINARY_URL is required")
-	}
 
 	authURL, err := url.Parse(os.Getenv("AUTH_SERVICE_URL"))
 	if err != nil || authURL.Host == "" {

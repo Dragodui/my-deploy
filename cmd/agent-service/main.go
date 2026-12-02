@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	agentsvc "github.com/dragodui/my-deploy/internal/agentSvc"
 	shareddb "github.com/dragodui/my-deploy/internal/shared/db"
@@ -36,7 +38,7 @@ func main() {
 		migrationDir = "migrations/agent"
 	}
 	if err := shareddb.Migrate(db, migrationDir); err != nil {
-		log.Printf("Warning: migrations failed: %v", err)
+		log.Fatalf("migrations failed: %v", err)
 	}
 
 	// repo, service, handler
@@ -46,11 +48,34 @@ func main() {
 	registry := agentsvc.NewAgentRegistry()
 	wsHandler := agentsvc.NewWSHandler(registry, agentRepo)
 
+	// remove old bootstrap tokens now and then
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if n, err := agentRepo.DeleteStaleBootstrapTokens(ctx); err != nil {
+				log.Printf("[WARN] bootstrap token cleanup: %v", err)
+			} else if n > 0 {
+				log.Printf("removed %d stale bootstrap tokens", n)
+			}
+			cancel()
+			<-ticker.C
+		}
+	}()
+
 	// grpc for communication between services
-	lis, _ := net.Listen("tcp", ":"+strconv.Itoa(cfg.GRPCPort))
+	lis, err := net.Listen("tcp", ":"+strconv.Itoa(cfg.GRPCPort))
+	if err != nil {
+		log.Fatalf("failed to listen for grpc: %v", err)
+	}
 	grpcServer := grpc.NewServer()
 	agentpb.RegisterAgentInternalServer(grpcServer, &agentsvc.AgentGRPCServer{Registry: registry, Repo: agentRepo})
-	go grpcServer.Serve(lis)
+	go func() {
+		if err := grpcServer.Serve(lis); err != nil {
+			log.Fatalf("grpc server stopped: %v", err)
+		}
+	}()
 
 	// http for gateway
 	mux := http.NewServeMux()

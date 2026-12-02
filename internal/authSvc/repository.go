@@ -18,7 +18,7 @@ func NewUserRepository(db *sql.DB) *UserRepository {
 
 func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*models.User, error) {
 	var user models.User
-	if err := r.db.QueryRowContext(ctx, "SELECT id, email, name, password FROM users WHERE email = $1", email).Scan(&user.ID, &user.Email, &user.Name, &user.Password); err != nil {
+	if err := r.db.QueryRowContext(ctx, "SELECT id, email, name, password FROM users WHERE lower(email) = lower($1) ORDER BY created_at LIMIT 1", email).Scan(&user.ID, &user.Email, &user.Name, &user.Password); err != nil {
 		return nil, err
 	}
 

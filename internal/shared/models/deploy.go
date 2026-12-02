@@ -80,15 +80,21 @@ type Deployment struct {
 	Env     []string        `json:"env" db:"env"`
 	AgentID string          `json:"agent_id" db:"agent_id"`
 
-	Status    string    `json:"status" db:"status"`
+	Memory string `json:"memory,omitempty" db:"memory"`
+	CPU    int    `json:"cpu,omitempty" db:"cpu"`
+
+	Status string `json:"status" db:"status"`
+	// Error is the last failure reported for this deployment.
+	Error     string    `json:"error,omitempty" db:"error"`
 	Progress  string    `json:"progress,omitempty" db:"-"`
 	CreatedAt time.Time `json:"created_at" db:"created_at"`
 }
 
 type UpdateDeploymentReq struct {
-	Name    *string       `json:"name,omitempty"`
-	Image   *string       `json:"image,omitempty"`
-	Ports   []PortBinding `json:"ports,omitempty"`
-	Env     []string      `json:"env,omitempty"`
-	AgentID *string       `json:"agent_id,omitempty" db:"agent_id"`
+	Name  *string       `json:"name,omitempty"`
+	Image *string       `json:"image,omitempty"`
+	Ports []PortBinding `json:"ports,omitempty"`
+	Env   []string      `json:"env,omitempty"`
+	// AgentID moves the deployment to another of the user's agents.
+	AgentID *string `json:"agent_id,omitempty" db:"agent_id"`
 }

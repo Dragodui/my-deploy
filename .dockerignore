@@ -1,0 +1,5 @@
+.git
+bin
+charts
+*.md
+.env

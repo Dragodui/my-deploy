@@ -21,7 +21,12 @@ docker compose up --build
 # Proto files: internal/shared/proto/authpb/proto/, internal/shared/proto/agentpb/proto/
 ```
 
-There are no tests in this codebase yet.
+```bash
+# Tests
+go test -race ./...
+```
+
+Tests live next to the code (agent, agentSvc, deploySvc, shared/auth). CI runs vet, tests and `docker compose build`.
 
 ## Architecture
 
@@ -68,4 +73,10 @@ Each service reads config from env vars. Key vars per service:
 
 ### Database
 
-Each DB service has its own PostgreSQL database. Migrations are in `migrations/{auth,agent,deploy}/`. Each service has a separate Postgres instance in docker-compose.
+Each DB service has its own PostgreSQL database. Migrations are in `migrations/{auth,agent,deploy}/` and are tracked in a `schema_migrations` table, so add new numbered files instead of editing applied ones. Each service has a separate Postgres instance in docker-compose.
+
+### Notes
+
+- Downstream services trust `X-User-ID`; the gateway strips it from client requests and only sets it after validating the JWT.
+- Every write to an agent WebSocket goes through `AgentConn.Write` (gorilla/websocket allows one writer).
+- In-progress deployments are tracked in memory; on startup deploy-service marks leftovers as `error`.

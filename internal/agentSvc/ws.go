@@ -1,17 +1,24 @@
 package agentsvc
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/dragodui/my-deploy/internal/agent"
+	"github.com/dragodui/my-deploy/internal/shared/models"
 	"github.com/gorilla/websocket"
 )
 
-const maxWSMessageBytes = 1 << 20
+const (
+	maxWSMessageBytes = 1 << 20
+	// Agents ping every 30s; drop connections that stay silent much longer.
+	readIdleTimeout = 90 * time.Second
+)
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: sameOriginOrNoOrigin,
@@ -31,13 +38,27 @@ func sameOriginOrNoOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
-type WSHandler struct {
-	registry *AgentRegistry
-	repo     *AgentRepository
+// AgentLookup is the part of the repository the WebSocket handler needs.
+type AgentLookup interface {
+	GetByToken(ctx context.Context, token string) (*models.Agent, error)
+	UpdateLastSeen(ctx context.Context, agentID string) error
 }
 
-func NewWSHandler(reg *AgentRegistry, repo *AgentRepository) *WSHandler {
+type WSHandler struct {
+	registry *AgentRegistry
+	repo     AgentLookup
+}
+
+func NewWSHandler(reg *AgentRegistry, repo AgentLookup) *WSHandler {
 	return &WSHandler{registry: reg, repo: repo}
+}
+
+func (h *WSHandler) touch(agentID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.repo.UpdateLastSeen(ctx, agentID); err != nil {
+		log.Printf("[WARN] update last_seen for %s: %v", agentID, err)
+	}
 }
 
 func (h *WSHandler) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +69,12 @@ func (h *WSHandler) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ag, err := h.repo.GetByToken(r.Context(), token)
-	if err != nil || ag == nil {
+	if err != nil {
+		log.Printf("[ERROR] agent lookup: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if ag == nil {
 		http.Error(w, "invalid agent token", http.StatusUnauthorized)
 		return
 	}
@@ -64,14 +90,17 @@ func (h *WSHandler) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 
 	ac := h.registry.Register(agentID, conn)
 	log.Printf("agent connected: %s", agentID)
+	h.touch(agentID)
 
 	defer func() {
-		h.registry.Unregister(agentID)
-		conn.Close()
+		h.registry.Unregister(agentID, ac)
+		ac.Close()
+		h.touch(agentID)
 		log.Printf("agent disconnected: %s", agentID)
 	}()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(readIdleTimeout))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseNormalClosure) {
@@ -80,20 +109,19 @@ func (h *WSHandler) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var raw map[string]json.RawMessage
-		if err := json.Unmarshal(msg, &raw); err != nil {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(msg, &head); err != nil {
 			continue
 		}
 
-		var msgType string
-		if t, ok := raw["type"]; ok {
-			json.Unmarshal(t, &msgType)
-		}
-
-		switch msgType {
+		switch head.Type {
 		case "ping":
-			pong, _ := json.Marshal(map[string]string{"type": "pong"})
-			conn.WriteMessage(websocket.TextMessage, pong)
+			if err := ac.writeJSON(map[string]string{"type": "pong"}); err != nil {
+				return
+			}
+			go h.touch(agentID)
 		case "result":
 			var result agent.Result
 			if err := json.Unmarshal(msg, &result); err != nil {

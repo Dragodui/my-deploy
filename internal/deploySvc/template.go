@@ -2,7 +2,9 @@ package deploysvc
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/dragodui/my-deploy/internal/shared/models"
@@ -21,14 +23,18 @@ func NewTemplateClient(baseURL string) *TemplateClient {
 }
 
 func (c *TemplateClient) Get(id string) (*models.AppTemplate, bool) {
-	resp, err := c.http.Get(c.baseURL + "/internal/templates/" + id)
+	resp, err := c.http.Get(c.baseURL + "/internal/templates/" + url.PathEscape(id))
 	if err != nil {
+		log.Printf("[ERROR] template lookup %q: %v", id, err)
 		return nil, false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
 
 	var template models.AppTemplate
-	if err := json.NewDecoder(resp.Body).Decode(&template); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&template); err != nil || template.Image == "" {
 		return nil, false
 	}
 
